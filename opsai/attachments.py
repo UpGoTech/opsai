@@ -20,6 +20,7 @@ from frappe import _
 # OpsPilot parity (src/lib/attachments.ts).
 ATTACH_IMAGE_MAX_BYTES = 25 * 1024 * 1024
 ATTACH_FILE_MAX_BYTES = 80 * 1024 * 1024
+
 MAX_ATTACHMENTS_PER_MESSAGE = 10
 
 IMAGE_EXT = frozenset({"png", "jpg", "jpeg", "gif", "webp", "bmp"})
@@ -100,6 +101,31 @@ def max_bytes_for(kind: str) -> int:
 	return ATTACH_IMAGE_MAX_BYTES if kind == "image" else ATTACH_FILE_MAX_BYTES
 
 
+def transport_max_bytes() -> int:
+	"""The most the HTTP path carries at all: the web server's body limit and Frappe's, the lower.
+
+	A body over this is rejected before it reaches Python, so it comes back as an HTML 413 rather
+	than a JSON error — and the client, unable to read a message out of that, says only "Upload
+	failed". Keeping the app's own cap at or under this is what stops a file being offered that
+	can never arrive.
+	"""
+	from frappe.core.api.file import get_max_file_size
+
+	proxy = (frappe.conf or {}).get("max_file_size")
+	limits = [value for value in (int(proxy) if proxy else 0, get_max_file_size()) if value]
+	return min(limits) if limits else 25 * 1024 * 1024
+
+
+def effective_max_bytes(kind: str) -> int:
+	"""What a file of `kind` may weigh, never more than the transport can carry."""
+	return min(max_bytes_for(kind), transport_max_bytes())
+
+
+def attachment_limits() -> dict[str, int]:
+	"""The per-kind caps, for a client that turns a file away before uploading it."""
+	return {"image": effective_max_bytes("image"), "file": effective_max_bytes("file")}
+
+
 def _cache_key(file: str) -> str:
 	return f"{CACHE_PREFIX}:{frappe.session.user}:{file}"
 
@@ -167,7 +193,7 @@ def stage_attachment(file: str, model: str | None = None) -> dict[str, Any]:
 			size = len(doc.get_content() or b"")
 		except Exception:
 			size = 0
-	limit = max_bytes_for(kind)
+	limit = effective_max_bytes(kind)
 	if size > limit:
 		mb = limit // (1024 * 1024)
 		frappe.throw(
@@ -233,7 +259,7 @@ def load_attachment_bytes(file: str) -> dict[str, Any]:
 	content = doc.get_content()
 	if not content:
 		frappe.throw(_("{0} is empty.").format(fname), title=_("Empty File"))
-	limit = max_bytes_for(kind)
+	limit = effective_max_bytes(kind)
 	if len(content) > limit:
 		mb = limit // (1024 * 1024)
 		frappe.throw(_("{0} is too large (max {1} MB).").format(fname, mb), title=_("File Too Large"))

@@ -14,6 +14,7 @@ from frappe import _
 
 from opsai.artifacts import import_hermes_path, ingest_assistant_artifacts
 from opsai.attachments import (
+	attachment_limits,
 	caption_for_attachment_ids,
 	cleanup_attachments as _cleanup_staged_attachments,
 	partition_attachment_ids,
@@ -2382,6 +2383,7 @@ def boot() -> dict[str, Any]:
 		"default_provider": default_provider,
 		"providers": ["hermes"] if configured else [],
 		"file_types": [],
+		"attachment_limits": attachment_limits(),
 		"prefs": _user_prefs(),
 		"unavailable_tools": [],
 		"user": user,

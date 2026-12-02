@@ -21,7 +21,7 @@ export async function uploadFile(file, { maxBytes = null } = {}) {
 	try {
 		return await upload(file, { private: true });
 	} catch (error) {
-		if (isTooLarge(error, file)) {
+		if (isTooLarge(error)) {
 			throw tooLargeError(file?.name, file?.size ?? 0, maxBytes, error?.status ?? 413);
 		}
 		throw toApiError(error);
@@ -43,11 +43,11 @@ function stripTags(text) {
 	return String(text).replace(/<[^>]+>/g, "");
 }
 
-// frappe-ui reports a 413 as a server error carrying the raw HTML response, and a socket that
-// drops a too-large body as `kind: "network"`. Either way the size is what went wrong.
-function isTooLarge(error, file) {
+// Only treat failures that are actually about size. A bare XHR `error` event is `kind:
+// "network"` for any transport problem (dropped connection, blocked request, etc.) — mapping
+// that to "too large" made a 6.8 MB PDF claim it exceeded a 25 MB cap.
+function isTooLarge(error) {
 	if (error?.kind === "file-size") return true;
 	if (error?.status === 413) return true;
-	if (error?.kind === "network" && file?.size) return true;
 	return false;
 }

@@ -1,3 +1,5 @@
+import { FlowAPIError } from "@opsai/ui-core/client.js";
+
 import { presentEvent } from "./events.js";
 import { SessionStream } from "./stream.js";
 
@@ -12,6 +14,24 @@ const USER_PREFS = ["mode", "separateToolCalls"];
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 const SESSION_PAGE = 100; // opsai.api.LIST_LIMIT: a shorter page would never read as more
 
+// A file the site cannot take, said in a way a person can act on: the size, and the cap.
+// Shared with the transport, where the same limit shows up as a bare 413.
+export function tooLargeError(name, size, maxBytes, status = 413) {
+	const limit = formatSize(maxBytes);
+	const message = limit
+		? `${name || "This file"} is ${formatSize(size)}; the most this site accepts is ${limit}.`
+		: `${name || "This file"} is too large to upload (${formatSize(size)}).`;
+	return new FlowAPIError(status, message);
+}
+
+function formatSize(bytes) {
+	if (!bytes) return "0 MB";
+	const mb = bytes / (1024 * 1024);
+	return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+}
+
+const tooLarge = (file, maxBytes) => tooLargeError(file?.name, file?.size ?? 0, maxBytes);
+
 // The store's client surface over opsai.api (Hermes proxy). Sessions are Hermes sessions,
 // models come from the gateway, attachments are private Files staged through attach_file.
 // `transport` is the page's Frappe transport (frappe.js); `hooks` let the page choose the
@@ -24,6 +44,7 @@ export class FrappeClient {
 		this.configs = new Map(); // session → the config the store last saw
 		this.fileIds = new Map(); // file name → the File it was staged as, for this page
 		this.boot = boot ?? null; // the page's own boot answers the first models() call
+		this.attachmentLimits = boot?.attachment_limits ?? null;
 		this.setModels(boot?.models ?? []);
 	}
 
@@ -51,6 +72,7 @@ export class FrappeClient {
 	async models() {
 		const boot = this.boot ?? (await this.transport.call("opsai.api.boot"));
 		this.boot = null;
+		this.attachmentLimits = boot.attachment_limits ?? this.attachmentLimits;
 		this.setModels(boot.models);
 		this.hooks.onBoot?.(boot);
 		return {
@@ -285,7 +307,12 @@ export class FrappeClient {
 	}
 
 	async prepareAttachment(file, model) {
-		const uploaded = await this.transport.uploadFile(file);
+		// The site's own caps (opsai.attachments.attachment_limits) say what can arrive at all.
+		// Refuse here, before the bytes are sent: the web server kills an oversized body and the
+		// reply is a bare HTML 413, which reads as an opaque failure.
+		const maxBytes = this.maxBytesFor(file);
+		if (maxBytes && (file?.size ?? 0) > maxBytes) throw tooLarge(file, maxBytes);
+		const uploaded = await this.transport.uploadFile(file, { maxBytes });
 		try {
 			const staged = await this.transport.call("opsai.api.attach_file", {
 				file: uploaded.name,
@@ -305,6 +332,13 @@ export class FrappeClient {
 
 	discardAttachments(ids) {
 		return this.transport.call("opsai.api.cleanup_attachments", { attachments: ids });
+	}
+
+	// What boot reported the site accepts for this file's kind; null leaves it to the server.
+	maxBytesFor(file) {
+		const limits = this.attachmentLimits;
+		if (!limits) return null;
+		return IMAGE_FILE.test(file?.name ?? "") ? limits.image : limits.file;
 	}
 
 	async uploadAttachments(sid, files) {

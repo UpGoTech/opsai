@@ -13,8 +13,8 @@ function fakeTransport(answers = {}) {
 			const answer = answers[method];
 			return typeof answer === "function" ? answer(args) : answer;
 		},
-		async uploadFile(file) {
-			calls.push(["upload", file.name]);
+		async uploadFile(file, options) {
+			calls.push(["upload", file.name, options]);
 			return { name: `FILE-${file.name}` };
 		},
 		async deleteFile(name) {
@@ -178,6 +178,24 @@ test("attachments are staged as private Files for the picked model, discarded if
 		"opsai.api.cleanup_attachments",
 		{ attachments: ["FILE-broken.pdf"] },
 	]);
+});
+
+test("an attachment over the site's cap is refused with the real limit, before it is uploaded", async () => {
+	const transport = fakeTransport();
+	const client = new FrappeClient({
+		boot: { ...boot, attachment_limits: { image: 25 * 1024 * 1024, file: 50 * 1024 * 1024 } },
+		transport,
+	});
+	// a 60 MB PDF: over the transport's 50 MB, which is the number boot reports
+	await assert.rejects(
+		client.prepareAttachment({ name: "big.pdf", size: 60 * 1024 * 1024 }),
+		/60 MB.*50 MB/,
+	);
+	// nothing was sent: no upload, and no session to clean up after
+	assert.deepEqual(transport.calls, []);
+	// images are capped by their own, lower limit
+	assert.equal(client.maxBytesFor({ name: "shot.png" }), 25 * 1024 * 1024);
+	assert.equal(client.maxBytesFor({ name: "notes.txt" }), 50 * 1024 * 1024);
 });
 
 test("the model list comes from the page's boot first, then refreshes from the server", async () => {

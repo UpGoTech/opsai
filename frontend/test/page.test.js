@@ -472,7 +472,7 @@ test("boot is refetched only for the records it lists, skills when a skill or an
 	dom.window.Storage.prototype.setItem = setItem;
 });
 
-test("without a model the normal page shows the setup state and no composer, and keeps to the screen a phone's keyboard leaves; an admin can open OpsAi Users, and anyone else is told an admin needs to", async (t) => {
+test("without a model the normal page shows the setup state and no composer, and keeps to the screen a phone's keyboard leaves; users not on the OpsAI list are told to ask an admin with no Desk button", async (t) => {
 	// the keyboard shrinks only the visible part of the page; a pinch zoom does too, by its scale
 	const viewport = Object.assign(new dom.window.EventTarget(), { height: 844, scale: 1 });
 	const { scrollTo } = dom.window;
@@ -482,7 +482,7 @@ test("without a model the normal page shows the setup state and no composer, and
 		delete globalThis.visualViewport;
 		dom.window.scrollTo = scrollTo;
 	});
-	const el = mountPage(t, { boot: { ...boot, models: [] } });
+	const el = mountPage(t, { boot: { ...boot, models: [], hermes_configured: false } });
 	await until(() => called("opsai.api.list_sessions"));
 	await nextTick();
 	assert.ok(el.querySelector("[data-stub=SetupState]"));
@@ -502,30 +502,32 @@ test("without a model the normal page shows the setup state and no composer, and
 	assert.equal(resize(422, 2), "844px");
 
 	const { createPage } = await import("../src/page.js");
-	const mountSetup = (permissions) => {
-		const page = createPage({ ...boot, models: [], agents: [], permissions });
-		const state = { opened: 0 };
+	const mountSetup = (bootPatch) => {
+		const page = createPage({
+			...boot,
+			models: [],
+			agents: [],
+			hermes_configured: false,
+			hermes_connected: false,
+			...bootPatch,
+		});
 		const setup = document.createElement("div");
 		const app = createApp(SetupState).use(router);
-		app.provide("opsai", { setSettingsOpen: () => state.opened++ });
+		app.provide("opsai", { setSettingsOpen: () => {} });
 		app.provide("opsaiPage", page);
 		app.mount(setup);
 		t.after(() => app.unmount());
-		return { page, setup, state };
+		return { page, setup };
 	};
 
-	const admin = mountSetup({ "OpsAi Users": ["write", "create"] });
-	const button = [...admin.setup.querySelectorAll("button")].find((b) =>
-		b.textContent.includes("Open OpsAi Users")
+	const outsider = mountSetup({ permissions: { "OpsAi Users": ["write", "create"] } });
+	assert.equal(outsider.setup.querySelector("button"), null, "no Open OpsAi Users button");
+	assert.ok(
+		/ask an administrator/i.test(outsider.setup.textContent),
+		"ask administrator for OpsAI access"
 	);
-	assert.ok(button);
-	button.click();
-	assert.equal(admin.state.opened, 1);
-	assert.ok(admin.setup.textContent.includes("Set your Hermes gateway URL"));
-
-	const user = mountSetup({});
-	assert.equal(user.setup.querySelector("button"), null);
-	assert.ok(user.setup.textContent.includes("Ask an administrator to configure OpsAi Users."));
+	assert.ok(!outsider.setup.textContent.includes("Open OpsAi Users"));
+	assert.ok(!outsider.setup.textContent.includes("Grant access"));
 });
 
 test("when Hermes is disconnected the brain-offline state replaces the thread (including old logs) and hides the composer", async (t) => {
@@ -563,7 +565,46 @@ test("when Hermes is disconnected the brain-offline state replaces the thread (i
 	t.after(() => app.unmount());
 	assert.ok(setup.textContent.includes("Brain not connected"));
 	assert.ok(setup.textContent.includes("Brain offline"));
-	assert.ok([...setup.querySelectorAll("button")].some((b) => b.textContent.includes("Grant access")));
+	const connect = [...setup.querySelectorAll("button")].find((b) =>
+		b.textContent.includes("Connect")
+	);
+	assert.ok(connect, "OpsAi Users get a Connect button instead of Grant access");
+	assert.ok(!setup.textContent.includes("Grant access"));
+	assert.ok(!setup.textContent.includes("Open OpsAi Users"));
+});
+
+test("Connect on the brain-offline state calls connect_hermes and surfaces the error when it fails", async (t) => {
+	transport.answers["opsai.api.connect_hermes"] = {
+		ok: false,
+		connected: false,
+		message: "Hermes rejected the saved password",
+	};
+	t.after(() => {
+		delete transport.answers["opsai.api.connect_hermes"];
+	});
+
+	const { createPage } = await import("../src/page.js");
+	const page = createPage({
+		...boot,
+		hermes_configured: true,
+		hermes_connected: false,
+	});
+	const setup = document.createElement("div");
+	const app = createApp(SetupState).use(router);
+	app.provide("opsai", { setSettingsOpen: () => {} });
+	app.provide("opsaiPage", page);
+	app.mount(setup);
+	t.after(() => app.unmount());
+
+	const connect = [...setup.querySelectorAll("button")].find((b) =>
+		b.textContent.includes("Connect")
+	);
+	assert.ok(connect);
+	connect.click();
+	await until(() => called("opsai.api.connect_hermes"));
+	await nextTick();
+	assert.equal(page.state.boot.hermes_connected, false);
+	assert.ok(setup.textContent.includes("Hermes rejected the saved password"));
 });
 
 test("an explicit conversation URL opens even outside the recent session list, syncing a run that ended as it opened", async (t) => {

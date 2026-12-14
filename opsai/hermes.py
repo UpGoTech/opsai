@@ -130,6 +130,38 @@ def _save_session_cookies(user: str, cookies: dict[str, str]):
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit — connect must persist before next call
 
 
+def _hermes_session_cookies(cookies: dict[str, str]) -> dict[str, str]:
+	"""Keep only Hermes session cookies (AT ~15m + RT ~24h)."""
+	return {
+		k: v
+		for k, v in (cookies or {}).items()
+		if v and ("hermes_session" in k or k in ("hermes_session_at", "hermes_session_rt"))
+	}
+
+
+def refresh_session_cookies(settings: dict[str, Any], headers) -> bool:
+	"""Merge Set-Cookie from a Hermes response into settings and persist when changed.
+
+	Hermes rotates ``hermes_session_at`` (~15m) from ``hermes_session_rt`` on
+	authenticated calls. If OpsAi drops the rotated cookies, the next call
+	replays a stale RT and the session is revoked — forcing a manual Connect.
+	"""
+	if is_explicitly_disconnected(settings):
+		return False
+	incoming = _hermes_session_cookies(_parse_set_cookie(headers))
+	if not incoming:
+		return False
+	current = dict(settings.get("session_cookies") or {})
+	merged = _hermes_session_cookies({**current, **incoming}) or {**current, **incoming}
+	if merged == current:
+		return False
+	settings["session_cookies"] = merged
+	user = settings.get("user")
+	if user:
+		_save_session_cookies(user, merged)
+	return True
+
+
 def _cookie_header(cookies: dict[str, str]) -> str:
 	return "; ".join(f"{k}={v}" for k, v in cookies.items() if v)
 
@@ -257,12 +289,7 @@ def password_login(settings: dict[str, Any], *, persist: bool = True) -> dict[st
 				cookies[name] = c.value
 			if code >= 400:
 				raise HermesError(_("Hermes login failed ({0}): {1}").format(code, _error_detail(raw)))
-			keep = {
-				k: v
-				for k, v in cookies.items()
-				if "hermes_session" in k or k in ("hermes_session_at", "hermes_session_rt")
-			}
-			cookies = keep or cookies
+			cookies = _hermes_session_cookies(cookies) or cookies
 			if not cookies:
 				raise HermesError(_("Hermes login succeeded but returned no session cookies."))
 			if persist and settings.get("user"):
@@ -389,9 +416,11 @@ def request(
 		with _opener().open(req, timeout=timeout) as resp:
 			raw = resp.read().decode("utf-8", errors="replace")
 			code = getattr(resp, "status", 200)
+			refresh_session_cookies(settings, resp.headers)
 			if is_login_redirect(code, resp.headers, raw) and not _retried:
 				# Session expired — refresh cookies and retry once (never after Disconnect).
 				if session_reconnect_allowed(settings) and (settings.get("gateway_username") or "").strip():
+					settings["session_cookies"] = {}
 					password_login(settings, persist=True)
 					return request(
 						method,
@@ -407,8 +436,12 @@ def request(
 		frappe.throw(str(err))
 	except HTTPError as err:
 		raw = err.read().decode("utf-8", errors="replace") if err.fp else str(err)
-		if is_login_redirect(err.code, err.headers, raw) and not _retried:
+		if (
+			(is_login_redirect(err.code, err.headers, raw) or err.code in (401, 403))
+			and not _retried
+		):
 			if session_reconnect_allowed(settings) and (settings.get("gateway_username") or "").strip():
+				settings["session_cookies"] = {}
 				password_login(settings, persist=True)
 				return request(
 					method,
@@ -454,10 +487,12 @@ def try_request(
 		with _opener().open(req, timeout=timeout) as resp:
 			raw = resp.read().decode("utf-8", errors="replace")
 			code = getattr(resp, "status", 200)
+			refresh_session_cookies(settings, resp.headers)
 			if is_login_redirect(code, resp.headers, raw) or code >= 400:
 				# One reconnect attempt for probes (never after Disconnect).
 				if session_reconnect_allowed(settings) and (settings.get("gateway_username") or "").strip():
 					try:
+						settings["session_cookies"] = {}
 						password_login(settings, persist=True)
 						headers = _auth_headers(settings)
 						headers["X-Hermes-Session-Key"] = session_key()
@@ -465,6 +500,7 @@ def try_request(
 						with _opener().open(req2, timeout=timeout) as resp2:
 							raw2 = resp2.read().decode("utf-8", errors="replace")
 							code2 = getattr(resp2, "status", 200)
+							refresh_session_cookies(settings, resp2.headers)
 							if is_login_redirect(code2, resp2.headers, raw2) or code2 >= 400:
 								return False, None, _error_detail(raw2) or f"HTTP {code2}"
 							if not raw2:
@@ -484,6 +520,28 @@ def try_request(
 				return False, None, _("Invalid JSON from Hermes")
 	except HTTPError as err:
 		raw = err.read().decode("utf-8", errors="replace") if err.fp else str(err)
+		if (
+			(is_login_redirect(err.code, err.headers, raw) or err.code in (401, 403))
+			and session_reconnect_allowed(settings)
+			and (settings.get("gateway_username") or "").strip()
+		):
+			try:
+				settings["session_cookies"] = {}
+				password_login(settings, persist=True)
+				headers = _auth_headers(settings)
+				headers["X-Hermes-Session-Key"] = session_key()
+				req2 = Request(url, data=data, headers=headers, method=method.upper())
+				with _opener().open(req2, timeout=timeout) as resp2:
+					raw2 = resp2.read().decode("utf-8", errors="replace")
+					code2 = getattr(resp2, "status", 200)
+					refresh_session_cookies(settings, resp2.headers)
+					if is_login_redirect(code2, resp2.headers, raw2) or code2 >= 400:
+						return False, None, _error_detail(raw2) or f"HTTP {code2}"
+					if not raw2:
+						return True, None, None
+					return True, json.loads(raw2), None
+			except Exception as retry_err:
+				return False, None, str(retry_err)
 		return False, None, _error_detail(raw) or str(err)
 	except URLError as err:
 		return False, None, str(err.reason or err)
@@ -520,10 +578,12 @@ def request_bytes(
 		with _opener().open(req, timeout=timeout) as resp:
 			raw = resp.read()
 			code = getattr(resp, "status", 200)
+			refresh_session_cookies(settings, resp.headers)
 			# Peek at a text decode only for login / error detection.
 			sample = raw[:2000].decode("utf-8", errors="replace") if raw else ""
 			if is_login_redirect(code, resp.headers, sample) and not _retried:
 				if session_reconnect_allowed(settings) and (settings.get("gateway_username") or "").strip():
+					settings["session_cookies"] = {}
 					password_login(settings, persist=True)
 					return request_bytes(
 						method,
@@ -542,8 +602,12 @@ def request_bytes(
 	except HTTPError as err:
 		raw = err.read() if err.fp else b""
 		sample = raw.decode("utf-8", errors="replace") if raw else str(err)
-		if is_login_redirect(err.code, err.headers, sample) and not _retried:
+		if (
+			(is_login_redirect(err.code, err.headers, sample) or err.code in (401, 403))
+			and not _retried
+		):
 			if session_reconnect_allowed(settings) and (settings.get("gateway_username") or "").strip():
+				settings["session_cookies"] = {}
 				password_login(settings, persist=True)
 				return request_bytes(
 					method,

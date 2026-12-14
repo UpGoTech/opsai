@@ -28,6 +28,9 @@ from opsai.hermes import (
 	_opener,
 	ensure_session,
 	get_user_settings,
+	password_login,
+	refresh_session_cookies,
+	session_reconnect_allowed,
 )
 
 try:
@@ -69,8 +72,12 @@ def _ws_url(settings: dict[str, Any], *, ticket: str | None = None, token: str |
 	raise HermesError(_("Hermes WebSocket URL requires a ticket or session token."))
 
 
-def mint_ws_ticket(settings: dict[str, Any] | None = None) -> str:
-	"""POST /api/auth/ws-ticket — single-use, ~30s."""
+def mint_ws_ticket(settings: dict[str, Any] | None = None, *, _retried: bool = False) -> str:
+	"""POST /api/auth/ws-ticket — single-use, ~30s.
+
+	On 401/403, re-login once with saved credentials (never after Disconnect) so
+	chat recovers from expired ``hermes_session_at`` without a manual Connect.
+	"""
 	settings = ensure_session(settings or get_user_settings())
 	headers = _auth_headers(settings)
 	if "Cookie" not in headers and "Authorization" not in headers:
@@ -88,6 +95,8 @@ def mint_ws_ticket(settings: dict[str, Any] | None = None) -> str:
 		with _opener().open(req, timeout=20) as resp:
 			raw = resp.read().decode("utf-8", errors="replace")
 			code = getattr(resp, "status", 200)
+			# Persist rotated AT/RT cookies from a successful mint.
+			refresh_session_cookies(settings, resp.headers)
 			if code >= 400:
 				raise HermesError(_("WS ticket mint failed ({0}): {1}").format(code, _error_detail(raw)))
 			body = json.loads(raw) if raw else {}
@@ -99,7 +108,15 @@ def mint_ws_ticket(settings: dict[str, Any] | None = None) -> str:
 		raise
 	except HTTPError as err:
 		raw = err.read().decode("utf-8", errors="replace") if err.fp else str(err)
-		if err.code in (401, 403):
+		if err.code in (401, 403) and not _retried:
+			if (
+				session_reconnect_allowed(settings)
+				and (settings.get("gateway_username") or "").strip()
+				and (settings.get("gateway_password") or "").strip()
+			):
+				settings["session_cookies"] = {}
+				password_login(settings, persist=True)
+				return mint_ws_ticket(settings, _retried=True)
 			raise HermesError(_("Hermes session expired — open OpsAi Users and click Connect.")) from err
 		raise HermesError(_("WS ticket mint failed ({0}): {1}").format(err.code, _error_detail(raw)[:400])) from err
 	except URLError as err:

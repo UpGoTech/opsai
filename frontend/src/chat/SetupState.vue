@@ -30,34 +30,41 @@
 				{{ __("Brain offline") }}
 			</span>
 		</div>
-		<Button
-			v-if="canConfigure && !brainMissing"
-			variant="solid"
-			:label="__('Open OpsAi Users')"
-			@click="openSettings"
-		/>
-		<Button
-			v-else-if="canConfigure && brainMissing"
-			variant="solid"
-			:label="__('Grant access in OpsAi Users')"
-			@click="openSettings"
-		/>
+		<!-- In OpsAi Users: Connect retries Hermes here (error stays on this screen). -->
+		<div v-if="brainMissing && hasOpsAiUser" class="flex flex-col items-center gap-3">
+			<Button
+				variant="solid"
+				:label="__('Connect')"
+				:loading="connecting"
+				:disabled="connecting"
+				@click="connect"
+			/>
+			<p v-if="connectError" class="max-w-sm text-pretty text-center text-sm text-ink-red-5">
+				{{ connectError }}
+			</p>
+		</div>
+		<!-- Not in OpsAi Users: ask an admin — no button that opens the Desk form. -->
 	</div>
 </template>
 
 <script setup>
-import { computed, inject } from "vue";
+import { computed, inject, ref } from "vue";
 import { Button } from "frappe-ui";
 import BrandMark from "@opsai/ui-core/components/BrandMark.vue";
 import { __ } from "@opsai/ui-core/translate.js";
 
-const flow = inject("opsai");
+import { call } from "../api/frappe.js";
+
+const store = inject("opsai", null);
 const page = inject("opsaiPage");
 const hasModels = computed(() => page.state.boot.models.length > 0);
-const canConfigure = computed(() => page.can("OpsAi Users", "write") || page.can("OpsAi Users", "create"));
+const hasOpsAiUser = computed(() => Boolean(page.state.boot.hermes_configured));
 const brainMissing = computed(
 	() => Boolean(page.state.boot.hermes_configured) && page.state.boot.hermes_connected === false
 );
+
+const connecting = ref(false);
+const connectError = ref("");
 
 const QUOTES = [
 	__("A body without a brain can only wait."),
@@ -81,39 +88,48 @@ const greeting = computed(() => {
 const heading = computed(() => (brainMissing.value ? __("Brain not connected") : greeting.value));
 
 const ACCESS_LINES = [
-	__("The brain is behind a locked door — ask an administrator for the key."),
-	__("Hermes is offline until someone with clearance wakes it. Ask an administrator."),
-	__("Your assistant is ready; its mind is not. Ask an administrator to grant access."),
-	__("No signal to the brain yet. Ask an administrator to open the gate."),
-	__("Thought is on hold. Ask an administrator to restore Hermes access."),
+	__("Ask an administrator to give you access to OpsAI."),
+	__("OpsAI is not enabled for your account yet — ask an administrator for access."),
+	__("You are not on the OpsAI user list. Ask an administrator to add you."),
+	__("No OpsAI access yet. Ask an administrator to grant it."),
+	__("Ask an administrator to enable OpsAI for your account."),
 ];
 
 const accessLine = computed(() => ACCESS_LINES[new Date().getDate() % ACCESS_LINES.length]);
 
 const subline = computed(() => {
-	if (brainMissing.value) return accessLine.value;
+	if (brainMissing.value) {
+		return __("Saved Hermes credentials can reconnect from here — click Connect.");
+	}
+	if (!hasOpsAiUser.value) {
+		return accessLine.value;
+	}
 	if (!hasModels.value) {
-		return canConfigure.value
-			? __("Set your Hermes gateway URL in OpsAi Users to get started.")
-			: __("Ask an administrator to configure OpsAi Users.");
+		return __("Ask an administrator to finish OpsAI setup for your account.");
 	}
 	return __("Ask an administrator to enable an agent.");
 });
 
-function openSettings() {
-	// Connect lives on the Desk OpsAi Users form — open it when Hermes is offline.
-	if (brainMissing.value) {
-		const user = page.state.boot.user?.name;
-		if (window.frappe?.set_route && user) {
-			window.frappe.set_route("Form", "OpsAi Users", user);
+async function connect() {
+	if (connecting.value) return;
+	connecting.value = true;
+	connectError.value = "";
+	try {
+		const result = await call("opsai.api.connect_hermes");
+		if (result?.ok && result?.connected) {
+			page.state.boot.hermes_connected = true;
+			await store?.refreshModels?.();
+			await store?.refreshSessions?.();
 			return;
 		}
-		if (user) {
-			window.open(`/app/opsai-users/${encodeURIComponent(user)}`, "_blank");
-			return;
-		}
+		page.state.boot.hermes_connected = false;
+		connectError.value =
+			result?.message || __("Could not connect to Hermes. Check credentials in OpsAi Users.");
+	} catch (err) {
+		page.state.boot.hermes_connected = false;
+		connectError.value = err?.message || __("Could not connect to Hermes.");
+	} finally {
+		connecting.value = false;
 	}
-	page.state.settingsTab = null;
-	flow.setSettingsOpen(true);
 }
 </script>

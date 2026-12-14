@@ -527,11 +527,13 @@ def test_connection(user: str | None = None):
 		return {
 			"ok": False,
 			"connected": False,
-			"message": _("Hermes is disconnected. Open OpsAi Users and click Connect."),
+			"message": _("Hermes is disconnected. Click Connect to sign in again."),
 			"gateway_url": gateway,
 		}
 
 	# Password mode with credentials but no cookies yet — sign in first (only when allowed).
+	# Never latch sticky Disconnected from a status poll — that blocked silent reconnect
+	# until someone opened OpsAi Users and clicked Connect again.
 	auth_mode = (settings.get("auth_mode") or "password").strip()
 	if (
 		session_reconnect_allowed(settings)
@@ -546,7 +548,6 @@ def test_connection(user: str | None = None):
 			password_login(settings, persist=True)
 		except Exception as err:
 			frappe.clear_messages()
-			_set_connection_status(target, _("Disconnected"))
 			return {"ok": False, "connected": False, "message": str(err), "gateway_url": gateway}
 
 	sessions_ok, _sessions_body, sessions_err = try_request(
@@ -582,7 +583,6 @@ def test_connection(user: str | None = None):
 		}
 
 	if sessions_ok:
-		_set_connection_status(target, _("Disconnected"))
 		return {
 			"ok": False,
 			"connected": False,
@@ -592,12 +592,11 @@ def test_connection(user: str | None = None):
 			"gateway_url": gateway,
 		}
 
-	_set_connection_status(target, _("Disconnected"))
 	hint = ws_err or sessions_err or _("Connection failed")
 	low = hint.lower()
 	if "login" in low or "no_cookie" in low or "unauthenticated" in low or "not connected" in low:
 		hint = _(
-			"{0} — Enter Hermes Username and Password, then click Connect."
+			"{0} — Click Connect to sign in again, or enter Hermes Username and Password in OpsAi Users."
 		).format(hint)
 	return {
 		"ok": False,
